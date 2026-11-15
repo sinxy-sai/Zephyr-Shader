@@ -304,7 +304,7 @@ float zephyr_almostIdentity(float x, float m, float n) {
 }
 
 float zephyr_getWaves(vec3 position) {
-    float wavesTime = frameTimeCounter * 0.0035;
+    float wavesTime = frameTimeCounter * WATER_FLOW_RATE;
     position *= WAVE_SCALE;
     vec2 p = position.xz - position.y;
     p += -3.875 * wavesTime;

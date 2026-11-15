@@ -194,6 +194,16 @@
 #define WATER_SCATTER_RGB          vec3(0.10, 0.42, 0.48)
 #define WATER_SURFACE_PATH         0.80
 #define WATER_FOG_DENSITY          0.38 //[0 0.06 0.12 0.2 0.3 0.38 0.5 0.7]
+// M78: WATER-SIDE coefficients kept deliberately SEPARATE from the
+// above-water body (iterationT composite1.fsh:78-87). Above water uses
+// fogDensity 0.29 / attenuation exponent 0.21 / colour (0.2,0.5,0.7);
+// underwater uses 0.04 / 0.04 / (0.1,0.6,1.0), so blue is almost unabsorbed
+// and the view stays clear instead of turning into grey mud at 20-40 m.
+#define WATER_UW_ATTEN_RATE        0.04
+#define WATER_UW_FOG_DENSITY       0.04
+#define WATER_UW_ATTEN_COLOR       vec3(0.10, 0.60, 1.00)
+#define WATER_UW_DEPTH_RANGE       8.0
+#define WATER_UW_SCATTER_GAIN      2.0
 // M54 - water/air interface seen FROM BELOW. M50 had four physical errors:
 //   1. only water-MARKED pixels were shaded, so the plane ended on a razor
 //      straight horizon line instead of an angular Snell window;
@@ -235,7 +245,9 @@
 // calibration; only the submerged volume gets smaller, dimmer motes.
 #define WATER_MOTE_UW_SIZE         0.10
 #define WATER_MOTE_UW_GAIN         0.55
-#define WATER_MOTE_UW_COLOR        vec3(0.72, 0.82, 0.94)
+// M78: the old (0.72,0.82,0.94) was nearly white; underwater motes now
+// share the cyan bubble palette instead of reading as unshaded white dust.
+#define WATER_MOTE_UW_COLOR        vec3(0.30, 0.72, 0.92)
 // M54: second, NEAR-field particle layer. A finer grid + smaller footprint +
 // lower density reads as small bubbles close to the eye, while the coarse
 // layer supplies distant suspended motes. Both share the fixed world grid,
@@ -245,6 +257,10 @@
 #define WATER_BUBBLE_DENSITY       0.07
 #define WATER_BUBBLE_RANGE         6.0
 #define WATER_BUBBLE_BRIGHTNESS    0.55
+// M78: 1 = cyan glass bead (dark centre, bright rim), 0 = flat cyan solid.
+// Both replace the flat additive white sprite that read as an unshaded dot.
+#define WATER_BUBBLE_GLASS         1.0
+#define WATER_BUBBLE_TINT          vec3(0.18, 0.68, 0.90)
 #define WATER_PARTICLE_GLOW_COLOR  vec3(0.32, 0.95, 0.86)
 #define WATER_PARTICLE_NIGHT_GLOW  0.85
 #define WATER_PARTICLE_NIGHT_BOOST 1.40 //[0 0.5 1 1.4 2 2.8 4]
@@ -399,9 +415,15 @@
 // M64 - ONE flow direction, ONE time source, ONE wave field shared by the
 // surface AND the caustics (photon water_normal.glsl:18-33).
 #define WATER_WAVE_SCALE           0.12
-// M65: one time source for the surface AND the caustics; doubled so the
-// east-west advance is visible over a couple of seconds.
-#define WATER_WAVE_SPEED           0.60
+// M70/M77: the surface wave field has its OWN time constant (WATER_FLOW_RATE
+// in common.glsl). This one now only drives the rain-ripple rings; halved
+// together with the flow rate at the user's request (flow was too fast).
+#define WATER_WAVE_SPEED           0.30
+// M77: iterationT's original 0.0035 was too fast for this build. Halved to
+// 0.00175. It feeds EVERY octave of zephyr_getWaves, so surface ripples,
+// slopes, crest shading and the colortex10 caustic normal map all slow
+// together - waves and caustics stay in phase.
+#define WATER_FLOW_RATE            0.00175
 // M70: mean flow direction used by the wave-slope gate and crest modulation.
 // The wave SHAPE now comes from iterationT's six-layer noise field in
 // common.glsl (WAVE_SCALE / WAVE_HEIGHT / CAUSTICS_TEX_RESOLUTION above).

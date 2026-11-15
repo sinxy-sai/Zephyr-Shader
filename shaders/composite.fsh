@@ -714,18 +714,42 @@ void main() {
 
 #if WATER_VOLUME_ENABLED
     if (underwaterView) {
-        // M31: Beer-Lambert underwater fog. Wavelength-dependent extinction
-        // turns distant geometry deep blue instead of merely dimming it.
-        // M54: the ambient term is blue-dominant now; continuum's reference
-        // mid-field is (5,100,146), i.e. blue > green, not cyan-green.
-        vec3 sigmaA = WATER_ABSORB_RGB * WATER_FOG_DENSITY;
+        // M78: iterationT composite1.fsh:78-87 uses TWO SEPARATE coefficient
+        // sets for above/below water. Zephyr used the same
+        // WATER_ABSORB_RGB * WATER_FOG_DENSITY for both: at 20 m only 47% of
+        // blue survived (40 m: 22%), so the underwater view became grey-blue
+        // mud instead of clear water. Water-side fog is ~7x thinner and its
+        // attenuation colour barely absorbs blue at all.
+        float uwEyeDepth = zephyr_uwEyeDepth();
+        float eyeWaterDepth = 1.0 - smoothstep(0.0, WATER_UW_DEPTH_RANGE,
+                                               uwEyeDepth);
         float waterPath = min(dist, 160.0);
-        vec3 Tw = exp(-sigmaA * waterPath);
+        vec3 attenColor = WATER_UW_ATTEN_COLOR * 0.99;
+        float uwOptical = waterPath * WATER_UW_ATTEN_RATE;
+        vec3 Tw = pow(attenColor, vec3(uwOptical));
+        // Kept for the interface path below (Tsurf); with these constants it
+        // no longer double-extinguishes the Snell window.
+        vec3 sigmaA = -log(attenColor) * WATER_UW_ATTEN_RATE;
+
         vec3 ambientUnder = mix(vec3(0.03, 0.07, 0.14),
                                 vec3(0.18, 0.36, 0.60), dayAmount);
         vec3 inScatter = WATER_SCATTER_RGB * ambientUnder
                        * WATER_INSCATTER * (0.65 + 0.35 * mu);
-        color = color * Tw + inScatter * (1.0 - Tw);
+        // iterationT: waterFogColor *= dot(viewDir, up)*0.4+0.6, plus a sun
+        // scatter term scaled by how close the player's eye is to the surface
+        // (their eyeBrightnessSmooth; our uwEyeDepth). This is what lights up
+        // the near field around the player while the far field stays cool.
+        inScatter *= clamp(dot(rd, vec3(0.0, 1.0, 0.0)) * 0.4 + 0.6,
+                           0.2, 1.2);
+        inScatter *= mix(0.75, 1.25, eyeWaterDepth);
+        inScatter += vec3(1.00, 0.95, 0.86) * dayAmount
+                   * WATER_UW_SCATTER_GAIN * eyeWaterDepth
+                   * (0.65 + 0.35 * mu) * WATER_SCATTER_RGB * 0.05;
+        // Mix toward the water colour with a 7x thinner fog (0.04 vs 0.29)
+        // instead of adding in-scatter onto a heavily absorbed image.
+        float visibility = exp2(-waterPath * WATER_UW_FOG_DENSITY);
+        color = color * Tw;
+        color = mix(inScatter, color, clamp(visibility, 0.0, 1.0));
 
         // M56: ONE eye->surface estimate shared by the interface, the shafts
         // and the particles. The participating medium ends at whichever is
@@ -733,7 +757,7 @@ void main() {
         // report dist = 1e6, so the shaft march ran all 8 slabs through
         // "22 m of water" that is not there - that is the pale horizontal
         // band in z110. Down-facing rays have no interface overhead.
-        float uwEyeDepth = zephyr_uwEyeDepth();
+        // (uwEyeDepth computed once at the top of this block for M78.)
         float tIface = clamp(uwEyeDepth / max(rd.y, 0.045), 0.0, 160.0);
         float mediumEnd = min(min(dist, 160.0),
                               rd.y > 0.02 ? tIface : 160.0);
@@ -842,8 +866,12 @@ void main() {
             // modulation still gives iterationT's dark "rocky ceiling", with
             // no chromatic contamination at all.
             float mirrorLum = clamp(zephyr_luma(mirrorCol), 0.0, 1.2);
-            vec3 mirrorBody = inScatter * 1.55
-                            + WATER_SCATTER_RGB * ambientUnder * 0.12;
+            // M78: iterationT zeroes the TIR region and lets only the dim
+            // water colour show, so the Snell window reads as a bright hole
+            // in a dark ceiling. The old 1.55x inScatter made that ceiling
+            // nearly as bright as the window.
+            vec3 mirrorBody = inScatter * 0.55
+                            + WATER_SCATTER_RGB * ambientUnder * 0.05;
             float reflW = WATER_UW_MIRROR * mix(1.0, 1.25, 1.0 - cosI);
             vec3 tirCol = mirrorBody
                         * mix(1.0,
@@ -929,7 +957,17 @@ void main() {
                 float b = zephyr_waterMoteEx(p, rd, WATER_BUBBLE_GRID,
                                             WATER_BUBBLE_SIZE,
                                             WATER_BUBBLE_DENSITY);
-                bubbles += vec3(0.80, 0.90, 1.00) * b * Tp;
+                // M78: flat additive white sprites read as unshaded dots.
+                // Retint into a cyan glass bead (dark body, bright rim) or a
+                // flat cyan tint, per WATER_BUBBLE_GLASS. Still a raymarched
+                // additive volume, but it now reads as tinted glass instead
+                // of raw MC-white with no lighting response.
+                float beadRim = smoothstep(0.25, 0.85, b);
+                vec3 bubbleGlass = mix(vec3(0.05, 0.30, 0.46),
+                                       vec3(0.58, 0.94, 1.00), beadRim);
+                vec3 bubbleTint = mix(WATER_BUBBLE_TINT, bubbleGlass,
+                                      clamp(WATER_BUBBLE_GLASS, 0.0, 1.0));
+                bubbles += bubbleTint * b * Tp;
             }
         }
         color += motes * (moteGain / float(WATER_PARTICLE_STEPS))
