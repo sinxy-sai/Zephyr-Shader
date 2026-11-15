@@ -273,78 +273,83 @@ vec3 zephyr_nightSky(vec3 rd, vec3 sunDir, float dayAmount, float rain) {
 // so ripple highlights and reflections break up the repeating MC water tile.
 // M51 ---------------------------------------------------------------------
 // Gerstner wave field, ported from photon's include/surface/water_normal.glsl.
-// The previous version stretched one isotropic noise texture along an axis,
-// which produced slanted "sandpaper" bands. Real water is a SUM of gerstner
-// waves at decreasing amplitude / increasing frequency, each rotated by the
-// golden angle, with a slow low-frequency noise perturbing the phase. The
-// height is then differentiated with finite differences to get the slope.
-const float ZEPHYR_TAU    = 6.28318530718;
+// M70: Gerstner plane waves are gone. The surface height is now iterationT's
+// six-layer sheared-noise field (see below), which is also the source of the
+// wave-normal map used by the 3x3 refractive caustics.
 
-float zephyr_gerstner(vec2 coord, vec2 dir, float t, float noise,
-                      float wavelength) {
-    const float g = 9.8;
-    float k = ZEPHYR_TAU / max(wavelength, 0.05);
-    float w = sqrt(g * k);                  // deep-water dispersion
-    float x = w * t - k * (dot(dir, coord) + noise);
-    float s = sin(x) * 0.5 + 0.5;
-    return s * s;                           // sharp crests, flat troughs
+// M70 ---------------------------------------------------------------------
+// iterationT Lib/IndividualFounctions/WaterWaves.glsl:1-91. Six anisotropic,
+// SHEARED noisetex octaves summed with weights 1/4/8/16/30/20; each layer
+// drifts at its own speed. This is what produces the fine natural lake
+// ripples in the reference capture - NOT Gerstner plane waves, and NOT a
+// height band painted onto the water colour.
+// The shear belongs to the WAVE HEIGHT field (M62 wrongly injected it into
+// the Gerstner PHASE). A dedicated normal map generated from this SAME field
+// drives the 3x3 refractive caustics in composite.fsh.
+vec4 zephyr_textureSmooth(sampler2D tex, vec2 coord) {
+    coord = coord * 64.0 + 0.5;
+    vec2 whole = floor(coord);
+    vec2 part = coord - whole;
+    coord = (whole + part * part * (3.0 - 2.0 * part) - 0.5) / 64.0;
+    return textureLod(tex, coord, 0.0);
 }
 
-// M64 ---------------------------------------------------------------------
-// Gerstner PLANE waves: phase = w*t - k*dot(dir, coord), so the crests are
-// the straight lines dot(dir, coord) = const, running PERPENDICULAR to `dir`
-// and advancing ALONG `dir` via w*t. With WATER_WAVE_DIR = (1,0) the crests
-// are north-south and travel east-west.
-//
-// M62 mistake (fixed): iterationT's anisotropic SHEAR belongs to the wave
-// HEIGHT noise used to build a normal map, NOT to the Gerstner PHASE.
-// Injecting sheared noise into the phase tore the straight crests into long
-// thin filaments; since that noise scrolled along a hard-coded world +z,
-// the filaments appeared to slide along their OWN length instead of across.
-float zephyr_waterHeight(vec2 coord, vec2 dir, float t) {
-    const float persistence = WATER_WAVE_PERSISTENCE;
-    const float lacunarity  = WATER_WAVE_LACUNARITY;
-    const float ampNorm = (1.0 - persistence)
-                        / (1.0 - pow(persistence,
-                                     float(WATER_WAVE_ITERATIONS)));
-    vec2 flow = normalize(dir);
-
-    // Low-frequency ISOTROPIC phase noise: it only bends crests gently.
-    // Any time drift follows `flow`, never a fixed world axis.
-    vec2 ncoord = coord * 0.007 - flow * (0.25 * t * 0.02);
-
-    float h = 0.0;
-    float amp = 1.0;
-    float freq = WATER_WAVE_FREQUENCY;
-    float wl = 1.0;
-    for (int i = 0; i < WATER_WAVE_ITERATIONS; ++i) {
-        float n = (texture(noisetex, ncoord).y - 0.5)
-                * 2.0 * WATER_WAVE_NOISE_STRENGTH;
-        // A few degrees of per-octave jitter keeps the crests LAYERED
-        // instead of a perfectly parallel washboard; mean direction = flow.
-        float ang = (float(i) - 0.5 * float(WATER_WAVE_ITERATIONS - 1))
-                  * WATER_WAVE_SPREAD;
-        float ca = cos(ang), sa = sin(ang);
-        vec2 d = vec2(ca * flow.x - sa * flow.y,
-                      sa * flow.x + ca * flow.y);
-        h += zephyr_gerstner(coord * freq, d, t, n, wl) * amp;
-        amp *= persistence;
-        freq *= lacunarity;
-        wl *= 1.5;
-        ncoord *= 1.8;   // M64: was 2.5 - high-octave noise made the crests hairy
+float zephyr_almostIdentity(float x, float m, float n) {
+    x = abs(x * 2.0 - 1.0);
+    if (x <= m) {
+        float t = x / m;
+        x = ((2.0 * n - m) * t + (2.0 * m - 3.0 * n)) * t * t + n;
     }
-    h *= ampNorm;
+    return 1.0 - x;
+}
 
-    // Slow swell: same flow, ADDED (not mixed over) the ripple chain, and
-    // normalised so WATER_WAVE_STRENGTH / INFLUENCE keep their calibrated
-    // slope amplitude (M41 reflection and M54 interface depend on it).
-    vec2 swellCoord = coord * 0.004 - flow * (t * 0.01);
-    float swellNoise = (texture(noisetex, swellCoord).y - 0.5)
-                     * 2.0 * WATER_SWELL_NOISE;
-    float swell = zephyr_gerstner(coord * WATER_SWELL_FREQ, flow,
-                                  t * WATER_SWELL_SPEED,
-                                  swellNoise, WATER_SWELL_WAVELENGTH);
-    return (h + swell * WATER_SWELL_MIX) / (1.0 + WATER_SWELL_MIX);
+float zephyr_getWaves(vec3 position) {
+    float wavesTime = frameTimeCounter * 0.0035;
+    position *= WAVE_SCALE;
+    vec2 p = position.xz - position.y;
+    p += -3.875 * wavesTime;
+    p.x = -p.x;
+
+    vec2 waves = vec2(0.0);
+    waves += vec2(zephyr_textureSmooth(noisetex,
+                  p * vec2(2.0, 1.2) + vec2(0.0, p.x * 2.1)).w, 1.0);
+    p = p * 0.475 + vec2(-5.16, -7.75) * wavesTime;
+    waves += vec2(zephyr_textureSmooth(noisetex,
+                  p * vec2(2.0, 1.4) + vec2(0.0, -p.x * 2.1)).w * 4.0, 4.0);
+    p *= 0.67; p.x += 7.75 * wavesTime;
+    waves += vec2(zephyr_textureSmooth(noisetex,
+                  p + vec2(0.0, p.x * 1.1)).z * 8.0, 8.0);
+    p *= 0.7; p.x += -2.82 * wavesTime;
+    waves += vec2(zephyr_textureSmooth(noisetex,
+                  p * vec2(1.0, 0.75) + vec2(0.0, -p.x * 1.7)).w * 16.0, 16.0);
+    p *= 0.45; p.x += wavesTime;
+    waves += vec2(zephyr_almostIdentity(zephyr_textureSmooth(noisetex,
+                  p * vec2(1.0, 0.8) + vec2(0.0, -p.x * 1.7)).z, 0.2, 0.1)
+                  * 30.0, 30.0);
+    p *= 0.5; p.x += wavesTime;
+    waves += vec2(zephyr_almostIdentity(zephyr_textureSmooth(noisetex,
+                  p * vec2(1.0, 0.8) + vec2(0.0, p.x * 1.7)).w, 0.2, 0.1)
+                  * 20.0, 20.0);
+    return waves.x / waves.y;
+}
+
+#define ZEPHYR_WAVE_SAMPLE_DIST 12.0
+vec3 zephyr_getWavesNormal(vec3 position, float waveHeight) {
+    position.xz -= 0.005 * ZEPHYR_WAVE_SAMPLE_DIST;
+    float c = zephyr_getWaves(position);
+    float l = zephyr_getWaves(position
+              + vec3(0.01 * ZEPHYR_WAVE_SAMPLE_DIST, 0.0, 0.0));
+    float u = zephyr_getWaves(position
+              + vec3(0.0, 0.0, 0.01 * ZEPHYR_WAVE_SAMPLE_DIST));
+    vec3 n = vec3(c - l, c - u, 1.0);
+    n.xy *= waveHeight * (WAVE_HEIGHT / ZEPHYR_WAVE_SAMPLE_DIST);
+    return normalize(n);
+}
+
+// Keep all existing call sites (water slope, caustics, debug view) unchanged:
+// the surface now reads the SAME wave field as the caustic normal map.
+float zephyr_waterHeight(vec2 coord, vec2 dir, float t) {
+    return zephyr_getWaves(vec3(coord.x, 0.0, coord.y));
 }
 
 // M53: discrete rain ripples. Expanding rings on a hashed grid, each cell

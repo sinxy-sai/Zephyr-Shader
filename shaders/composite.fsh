@@ -14,6 +14,58 @@ uniform sampler2D colortex2;
 uniform sampler2D colortex8;   // M17: dedicated stained-glass layer
 uniform sampler2D depthtex0;
 uniform sampler2D depthtex1;   // M42: SEABED on this build
+uniform sampler2D colortex10;  // M70: tiled wave-normal map from deferred
+
+// M70: iterationT Sunlight_Shadow.glsl:238-255. The normal map is tiled in
+// screen space; world position plus the refracted light direction's parallax
+// selects the tile, so the net stays anchored to the world as the camera moves.
+vec3 zephyr_wavesNormalFromTex(vec3 position) {
+    vec2 coord = position.xz;
+    vec3 lightDir = normalize(mat3(gbufferModelViewInverse)
+                              * normalize(shadowLightPosition));
+    // iterationT's worldShadowVector points from the light TO the surface,
+    // so the incident direction is -lightDir (dot(N, I) must be negative).
+    vec3 lightVector = refract(-lightDir, vec3(0.0, 1.0, 0.0),
+                               1.0 / WATER_CAUSTICS_IOR);
+    float ly = lightVector.y;
+    if (abs(ly) < 0.1) ly = ly < 0.0 ? -0.1 : 0.1;
+    coord += position.y * lightVector.xz / ly;
+    coord *= 0.02;
+    coord = fract(coord);
+    coord *= (1.0 / vec2(viewWidth, viewHeight))
+           * min(viewHeight, CAUSTICS_TEX_RESOLUTION);
+    return zephyr_decodeNormal(textureLod(colortex10, coord, 0.0).rgb);
+}
+
+// M70: iterationT Sunlight_Shadow.glsl:257-290. Nine jittered samples of the
+// refracted ray's landing point; the tighter they cluster on the shaded
+// pixel, the stronger the focusing. This is a physical caustic, not a noise
+// net, and it inherits the wave field's motion from colortex10.
+float zephyr_calculateCaustics(vec3 worldPos) {
+    vec3 lookupCenter = worldPos + vec3(0.0, 1.0, 0.0);
+    float caustics = 0.0;
+    for (int i = -1; i <= 1; ++i) {
+        for (int j = -1; j <= 1; ++j) {
+            vec3 lookupPoint = lookupCenter;
+            lookupPoint.xz += vec2(float(i), float(j))
+                            * WATER_CAUSTICS_SPREAD;
+            vec3 wavesNormal = zephyr_wavesNormalFromTex(lookupPoint).xzy;
+            vec3 refractVector = refract(vec3(0.0, 1.0, 0.0),
+                                         wavesNormal, 1.0);
+            // refract(I, N, 1.0) is the MIRROR direction, so y is ~-1 and
+            // must keep its sign: R/R.y cancels to a unit downward step.
+            // Clamping y to a positive floor (an earlier bug) sent all nine
+            // landing points to infinity and made every tap contribute 0.
+            float ry = refractVector.y;
+            if (abs(ry) < 0.05) ry = ry < 0.0 ? -0.05 : 0.05;
+            vec3 collisionPoint = lookupPoint - refractVector / ry;
+            collisionPoint -= worldPos;
+            float dist = dot(collisionPoint, collisionPoint) * 7.1;
+            caustics += 1.0 - clamp(dist * 7.0, 0.0, 1.0);
+        }
+    }
+    return caustics * 0.16 + 0.2;
+}
 
 /* RENDERTARGETS: 4 */
 layout(location = 0) out vec4 outColor;
@@ -350,38 +402,54 @@ void main() {
         float waterPath = clamp(length(vL) - length(vW),
                                 0.0, WATER_OPTICAL_MAX);
 
-        // M61: caustics on the SEABED. iterationT composite.fsh:158,326-327
-        // reconstructs worldPos from depthtex1 (the opaque layer) and gates
-        // on the water-surface mask. Applying it to the recovered bottom
-        // colour here keeps it visible from shore despite WATER_BOTTOM_MIX,
-        // and CAUSTICS_ABOVE_GAIN = 0 turns it off.
+        // M73: scattering destroys seabed DETAIL with distance, not just
+        // brightness - Beer-Lambert only darkens the texture, it cannot
+        // remove its contrast. Zephyr rebuilds `litBottom` from the raw
+        // colortex0 albedo, so full-resolution gravel survived into the far
+        // field no matter how strong the fog was. iterationT's far bank
+        // loses that contrast; fade toward luminance along the real path.
+        float detailFade = exp(-waterPath * WATER_BOTTOM_DETAIL_FADE);
+        behind = mix(vec3(zephyr_luma(behind)), behind, detailFade);
+
+        // M61/M73: caustics on the SEABED. Compute the NEUTRAL light here,
+        // but ADD it to the FINAL colour AFTER WaterFog (M73). M72 moved the
+        // fog to the end of this block, so folding caustics into litBottom
+        // made them get extinguished with the seabed - at GAIN 1.2 the A/B
+        // was only 6.5/255 and read as a vague blur, not a focusing net.
+        float causLight = 0.0;
 #if CAUSTICS_ENABLED
         vec3 bedWorld = (gbufferModelViewInverse * vec4(vL, 1.0)).xyz
                       + cameraPosition;
-        // M62: same time source as zephyr_waterWaves() above, so the net
-        // travels with the crests that cast it.
-        float caus = zephyr_caustics(bedWorld, frameTimeCounter);
+        // M70: 3x3 refractive focusing off the deferred wave-normal map.
+        // Subtract the 0.2 ambient floor so only the bright net is added.
+        float caus = max(zephyr_calculateCaustics(bedWorld) - 0.2, 0.0);
         float causFade = exp(-waterPath * 0.10);
-        // M62b: add NEUTRAL luminance, not a multiple of the coloured
-        // albedo. Multiplying litBottom here blew the seabed into orange /
-        // red patches (A/B whole mean 28.6, 90% of the frame changed).
-        litBottom += vec3(zephyr_luma(litBottom) * CAUSTICS_STRENGTH * 0.08)
-                   * caus * CAUSTICS_ABOVE_GAIN * causFade * dayAmount;
-        behind = mix(shaded, litBottom, WATER_BOTTOM_MIX);
+        // M62b: NEUTRAL luminance, not a multiple of the coloured albedo.
+        // M73: 0.08 was calibrated when the net was folded into litBottom
+        // (and got extinguished by WaterFog). On the final colour it needs
+        // enough gain to read as focused sunlight from above the surface.
+        causLight = zephyr_luma(litBottom) * CAUSTICS_STRENGTH * 0.20
+                  * caus * CAUSTICS_ABOVE_GAIN * causFade * dayAmount;
 #endif
 
-        // M61: iterationT's DOUBLE extinction (composite1.fsh:78-87),
-        // recalibrated on the measured radial path: full reference constants
-        // already swallowed the NEAR field on this shallow pond (M61 v1:
-        // near luma 154 -> 93), so the slider defaults map to half strength.
-        behind *= pow(WATER_ATTEN_RGB,
-                      vec3(waterPath * WATER_ATTEN_RATE * 0.3125));
+        // M74: WaterFog acts on the light that CROSSES the water body
+        // (`behind`), NOT on the interface mirror. M72 moved it onto the
+        // final colour to stop reflections bypassing extinction, but at a
+        // shallow bank-side view waterPath is 20-30 m so visibility ~0.01
+        // and mix(waterFogColor, color, ~0.01) replaced the WHOLE frame -
+        // building reflections, sky mirror and sun glint all vanished.
+        // The far bank is still swallowed here; the surface mirror is
+        // composited afterwards and kept in check by WATER_REFL_PATH_FADE
+        // and the M73 grazing gate (no fake reflections top-down).
         float visibility = exp2(-waterPath * WATER_SCATTER_RATE * 3.625);
         // WATER_DEEP_SCATTER = 0 keeps the neutral near-field water colour,
         // 1 uses the deep cyan-blue that hides the far bank.
-        vec3 waterFogColor = mix(WATER_SCATTER_SURF, WATER_SCATTER_DEEP,
-                                 clamp(WATER_DEEP_SCATTER, 0.0, 1.0))
+        float deepT = smoothstep(WATER_NEAR_PATH, WATER_FAR_PATH, waterPath)
+                    * clamp(WATER_DEEP_SCATTER, 0.0, 1.0);
+        vec3 waterFogColor = mix(WATER_SCATTER_SURF, WATER_SCATTER_DEEP, deepT)
                            * (0.20 + 0.40 * min(zephyr_luma(skyAmb), 1.0));
+        behind *= pow(WATER_ATTEN_RGB,
+                      vec3(waterPath * WATER_ATTEN_RATE * 0.3125));
         behind = mix(waterFogColor, behind, visibility);
 
         // M65: draw the GERSTNER CRESTS AFTER the fog mix - applying them
@@ -491,7 +559,24 @@ void main() {
               * WATER_REFL_CLOUD * (0.6 + 0.4 * dayAmount);
 #endif
 
-        vec3 refl = mix(skyR, envR, WATER_REFL_ENV_MIX);
+        // M73: ONE grazing term for the env lookup, the SSR march and the
+        // mirror weight. A fixed +LIFT screen sample only means anything for
+        // a grazing shore view; top-down it maps BANK pixels (trees, orange
+        // rails) onto the water as stretched false reflections. A/B with
+        // WATER_REFL_ENV_MIX 0 changed 21.7 in the upper-left corner.
+        float cosI = clamp(dot(-rd, waveN), 0.0, 1.0);
+        float grazing = smoothstep(0.30, 0.70, 1.0 - cosI);
+        // M75: the fixed +LIFT lookup stretches a single bank strip down the
+        // whole surface. It is only a usable mirror approximation for the
+        // SHALLOW half of the pool; on long water paths hand over to the
+        // analytic sky reflection and the turbid water body. (envR 0 A/B
+        // removed the streaks but left a flat bright blue sheet - the sky
+        // mirror alone is not turbidity, so the path fade above is needed
+        // as well.)
+        float envFade = 1.0 - smoothstep(WATER_REFL_ENV_START,
+                                         WATER_REFL_ENV_END, waterPath);
+        vec3 refl = mix(skyR, envR,
+                        WATER_REFL_ENV_MIX * grazing * envFade);
 
         // M46: real screen-space reflection for the water plane. The fixed
         // "+LIFT" lookup above can only guess where the shoreline is, so the
@@ -502,6 +587,15 @@ void main() {
         // which is what keeps it seam-free (the M42 rectangle came from a hard
         // hit boundary with no fallback).
 #if SSR_ENABLED
+        // M72: SSR is a GRAZING-ANGLE effect. Looking almost straight down,
+        // Fresnel is ~2% and the reflected ray points into the sky, so any
+        // screen-space hit in that pose is a false positive (the march lands
+        // on the water surface itself). A/B at this exact pose: SSR on/off
+        // changed 44.8% of the frame, painting crisp bank-side "reflections"
+        // that physically cannot be there. Gate the whole march by 1-cosI.
+        float ssrGrazing = grazing;   // M73: shared with the env lookup
+        float refW = 0.0;
+        if (ssrGrazing > 0.001) {
         vec3 Rv = normalize(mat3(gbufferModelView) * Rw);
         vec4 refClip = gbufferProjectionInverse
                      * vec4(texCoord * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
@@ -520,6 +614,8 @@ void main() {
                 || uv.y < 0.002 || uv.y > 0.998) break;
             float d = texture(depthtex0, uv).r;
             if (d >= 0.9999) continue;
+            // M72: the water surface must never reflect itself.
+            if (texture(colortex8, uv).b > 1.5) continue;
             float diff = (-refPos.z) - zephyr_linearDepth(d);
             if (diff > 0.0 && diff < SSR_THICKNESS * 2.5) {
                 refHit = uv;
@@ -527,7 +623,6 @@ void main() {
                 break;
             }
         }
-        float refW = 0.0;
         if (refHit.x >= 0.0) {
             vec2 ruv = clamp(refHit + slope * WATER_REFL_WAVE_UV * 0.55,
                              vec2(0.002), vec2(0.998));
@@ -537,20 +632,36 @@ void main() {
                        * smoothstep(0.0, 0.10, refHit.y)
                        * (1.0 - smoothstep(0.90, 1.0, refHit.y));
             vec3 ssrCol = max(texture(colortex3, ruv).rgb, vec3(0.0));
-            refl = mix(refl, ssrCol, edge * WATER_SSR_MIX * (1.0 - refT * 0.30));
-            refW = edge;
+            refl = mix(refl, ssrCol, edge * WATER_SSR_MIX
+                       * (1.0 - refT * 0.30) * ssrGrazing);
+            refW = edge * ssrGrazing;
+        }
         }
 #endif
 
         refl *= WATER_REFLECT_TINT;
-        float cosI = clamp(dot(-rd, waveN), 0.0, 1.0);
         float fres = WATER_F0 + (1.0 - WATER_F0)
                    * pow(1.0 - cosI, 5.0);
-        // Narrow sun glint riding on the wave facets.
-        float glint = pow(max(dot(Rw, sunDirWorld), 0.0),
+        // M76: sun glint is an INTERFACE specular reflection, NOT part of
+        // the water body. It used to be folded into `refl`, so M75's
+        // deep-water reflection fade scaled it down to reflWeight ~0.13 in
+        // the far field (A/B: far 3.56 vs near 18.97). Keep it as its own
+        // term so the sun path survives over turbid water.
+        // M76: use a DEDICATED stronger wave normal for the glint. The shared
+        // `Rw` barely tilts (slope * WATER_REFL_WAVE_N is 0.2-2.5 deg), so
+        // the reflected direction never sweeps across the sun and the glint
+        // collapses to one razor-thin geometric strip. Amplifying only the
+        // specular normal spreads the highlight into a facet glitter path
+        // without disturbing the env/SSR mirror.
+        vec3 glintN = normalize(vec3(
+            -slope.x * WATER_REFL_WAVE_N * WATER_GLITTER_N,
+             1.0,
+            -slope.y * WATER_REFL_WAVE_N * WATER_GLITTER_N));
+        vec3 glintR = normalize(reflect(rd, glintN));
+        float glint = pow(max(dot(glintR, sunDirWorld), 0.0),
                           WATER_REFL_SUN_POWER);
-        refl += vec3(1.00, 0.94, 0.82) * glint
-              * WATER_REFL_SUN_GAIN * dayAmount;
+        vec3 glintLight = vec3(1.00, 0.94, 0.82) * glint
+                        * WATER_REFL_SUN_GAIN * dayAmount;
         float reflWeight = clamp(fres * WATER_REFL_GAIN,
                                  0.0, WATER_REFL_MAX);
         // A near-vertical view should still show the bottom. Without this
@@ -559,6 +670,9 @@ void main() {
         // skyline only toward the grazing far field.
         reflWeight *= mix(WATER_REFL_NEAR_KEEP, 1.0,
                           smoothstep(0.12, 0.52, texCoord.y));
+        // M73: F0 ~2% at normal incidence; GAIN=16 was tuned for grazing
+        // shore views. Scale the whole mirror by the shared grazing term.
+        reflWeight *= mix(0.15, 1.0, grazing);
         // M60: a long slant path means the ray travels THROUGH the water
         // body, so the SURFACE mirror must give way to the volume. In M59
         // this weight sat near WATER_REFL_MAX in the far field with GAIN=16
@@ -570,7 +684,24 @@ void main() {
         reflWeight *= 1.0 - clamp(WATER_REFL_PATH_FADE, 0.0, 1.0)
                             * reflPathFade;
         color = mix(color, refl, reflWeight);
+        // M76: the glint uses the Fresnel weight BEFORE the path / near
+        // fades - a specular sun reflection happens at the boundary and
+        // must not be extinguished with the water column. The grazing
+        // factor keeps it tame in a top-down view (M73's regime) so the
+        // overhead-pose fix does not regress.
+        color += glintLight
+               * clamp(fres * WATER_REFL_GAIN, 0.0, WATER_REFL_MAX)
+               * mix(0.35, 1.0, grazing);
 #endif
+        // M74: the interface mirror above is intentionally NOT fogged -
+        // specular reflection happens AT the water/air boundary and never
+        // travels through the water column. WaterFog was applied to `behind`
+        // earlier in this block, so the far seabed still dissolves while
+        // the sky mirror, bank reflections and sun glint stay readable.
+        // M73: focused sunlight lands on the seabed AFTER the water column
+        // has attenuated everything else. Adding the net here keeps it
+        // visible from shore without letting it be swallowed by the fog.
+        color += vec3(causLight);
     }
 #endif
     // ---------------------------------------------------------------------

@@ -21,8 +21,9 @@ uniform sampler2D colortex8;      // M34: pane transmitted colour for glass SSS
 
 // M7: change to "3,6" and re-add layout(location=1) out vec4 outHistory when
 // the temporal path is enabled (see shaders.properties for the full checklist).
-/* RENDERTARGETS: 3 */
+/* RENDERTARGETS: 3,10 */
 layout(location = 0) out vec4 outColor;
+layout(location = 1) out vec4 outWaveNormal;   // M70: tiled wave-normal map
 
 vec3 zephyr_viewPos(vec2 uv, float depth) {
     vec4 clip = gbufferProjectionInverse * vec4(uv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
@@ -191,6 +192,16 @@ vec2 zephyr_temporalAO(vec2 uv, float depth, vec3 viewPos, vec3 N) {
 #endif
 
 void main() {
+    // M70: generate the tiled wave-NORMAL map (iterationT deferred.fsh:18-31)
+    // into colortex10 BEFORE any debug early-return, so composite always has
+    // a complete texture. Screen-space tiling is intentional: the lookup in
+    // composite uses world position + light-direction parallax.
+    vec2 waveTexCoord = gl_FragCoord.xy
+            * (50.0 / min(viewHeight, CAUSTICS_TEX_RESOLUTION));
+    vec3 waveNormal = zephyr_getWavesNormal(
+            vec3(waveTexCoord.x, 1.0, waveTexCoord.y), 25.0);
+    outWaveNormal = vec4(zephyr_encodeNormal(waveNormal), 1.0);
+
     vec4 albedoData = texture(colortex0, texCoord);
     vec4 lightData = texture(colortex1, texCoord);
     vec4 normalData = texture(colortex2, texCoord);

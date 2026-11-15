@@ -176,9 +176,15 @@
 #define WATER_REFL_WAVE_UV         0.055 //[0 0.02 0.04 0.055 0.075 0.1 0.14]
 #define WATER_REFL_WAVE_N          1.10
 #define WATER_REFL_CLOUD           0.70 //[0 0.2 0.35 0.55 0.7 0.9 1.2]
-#define WATER_REFL_SUN_POWER       70.0
+// M76: the shared wave slope is scaled down for the reflection lookup
+// (STRENGTH 0.65 * INFLUENCE 0.06), leaving the specular normal at only
+// 0.2-2.5 deg. A dedicated, stronger normal lets individual facets sweep
+// the sun direction and form a glitter path. Only the glint uses it - the
+// env/SSR reflection keeps WATER_REFL_WAVE_N so the mirror is not shredded.
+#define WATER_GLITTER_N            18
+#define WATER_REFL_SUN_POWER       30
 #define WATER_REFL_NEAR_KEEP       0.55 //[0 0.2 0.35 0.55 0.75 1]
-#define WATER_REFL_SUN_GAIN        1.80 //[0 0.3 0.6 1.0 1.4 1.8 2.4]
+#define WATER_REFL_SUN_GAIN        1.0 //[0 0.3 0.6 1.0 1.4 1.8 2.4]
 
 // M31 - water volume: Beer-Lambert spectral absorption + underwater fog.
 // Red is absorbed fastest, so depth/slant path turns the body cyan-green
@@ -254,11 +260,18 @@
 #define CAUSTICS_NORMAL_GAIN       1.00
 #define CAUSTICS_DEPTH             1.50
 #define CAUSTICS_FOCUS_GAIN        0.70
+// M70 - iterationT wave field / caustic normal-map constants.
+// WaterWaves.glsl:32,195-196 and Sunlight_Shadow.glsl:241,246,275.
+#define WAVE_SCALE                 0.05
+#define WAVE_HEIGHT                1.20
+#define CAUSTICS_TEX_RESOLUTION    500.0
+#define WATER_CAUSTICS_IOR         1.20
+#define WATER_CAUSTICS_SPREAD      0.10
 // M61 - caustics on submerged geometry seen from ABOVE the surface are
 // computed in composite.fsh from the depthtex1 seabed world position.
 // The underwater calibration (STRENGTH 4.00) is too hot for a sunlit
 // seabed, so that pass gets its own gain; 0 disables it.
-#define CAUSTICS_ABOVE_GAIN        0.60 //[0 0.15 0.3 0.6 0.9 1.2]
+#define CAUSTICS_ABOVE_GAIN        0.9 //[0 0.15 0.3 0.6 0.9 1.2]
 // M54 - underwater shafts. The caustics ridge mask produced a row of hard
 // vertical BARS on the surface; broad low-frequency value noise gives a soft
 // volumetric glow instead. Same fixed world slabs + Beer-Lambert extinction.
@@ -305,15 +318,18 @@
 // near, >20 m toward the far bank). The old note claiming
 // "depthtex1 == depthtex0" was wrong and is removed.
 #define WATER_BODY_ENABLED         1 //[0 1]
-#define WATER_ATTEN_RATE           0.40 //[0 0.06 0.12 0.3 0.4 0.55 0.8 1.2]
+#define WATER_ATTEN_RATE           0.55 //[0 0.06 0.12 0.3 0.4 0.55 0.8 1.2]
 // M61: iterationT composite1.fsh:84 uses vec3(0.2,0.5,0.7)*0.99 for the
 // above-water attenuation. Zephyr's old (0.62,0.78,0.80) was far too close
 // to white to ever bury the far bank.
-#define WATER_ATTEN_RGB            vec3(0.20, 0.50, 0.70)
+// M71: slightly relax the red channel. iterationT starts at (0.2,0.5,0.7)
+// but applies it once to the already-fogged colour; Zephyr applies it on top
+// of a bottomAlbedo reconstruction, so pure reference values oversaturated.
+#define WATER_ATTEN_RGB            vec3(0.24, 0.52, 0.70)
 #define WATER_PATH_SCALE           0.18
 #define WATER_PATH_MAX            12.0
 #define WATER_SCATTER_SURF         vec3(0.14, 0.22, 0.24)
-#define WATER_SCATTER_RATE         0.04 //[0 0.01 0.03 0.04 0.06 0.08 0.12 0.2]
+#define WATER_SCATTER_RATE         0.06 //[0 0.01 0.03 0.04 0.06 0.08 0.12 0.2]
 // Bottom albedo recovered from colortex0 (which still contains the
 // seabed through the alpha-blended water surface).
 // M53 - shoreline foam. waterPath (slant optical path) is small on the
@@ -339,7 +355,10 @@
 // bring back the far bank - the white lines come from the gradient term.
 #define WATER_FOAM_NEAR_DIST       8.0
 #define WATER_FOAM_FAR_DIST       18.0
-#define WATER_BOTTOM_MIX           0.85 //[0 0.1 0.2 0.35 0.5 0.75 0.85 1]
+#define WATER_BOTTOM_MIX           0.35 //[0 0.1 0.2 0.35 0.5 0.75 0.85 1]
+// M73: how fast scattering erases SEABED TEXTURE CONTRAST along the radial
+// water path. 0 keeps full-resolution gravel everywhere (old behaviour).
+#define WATER_BOTTOM_DETAIL_FADE   0.12
 #define WATER_BOTTOM_LIGHT         0.62 //[0 0.2 0.4 0.62 0.8 1.0 1.2]
 #define WATER_FACET_GAIN           0.15
 // M61: near/far thresholds now live on the RADIAL water path (metres).
@@ -354,12 +373,27 @@
 // WATER_DEEP_SCATTER blends the neutral near-field water colour toward the
 // deep cyan-blue that swallows the far bank; 0 = neutral.
 #define WATER_DEEP_SCATTER         1.00 //[0 0.25 0.5 0.75 1]
-#define WATER_SCATTER_DEEP         vec3(0.05, 0.20, 0.36)
-// M60 / M61: the SURFACE mirror gives way to the water body on long paths,
-// otherwise WATER_REFL_GAIN=16 overwrites every bit of the extinction.
-#define WATER_REFL_PATH_FADE       0.45 //[0 0.25 0.45 0.6 0.75 0.85 1]
-#define WATER_REFL_PATH_START      6.0
-#define WATER_REFL_PATH_END        18.0
+// M71: iterationT composite1.fsh:54,60 gives a VERY dark waterFogColor
+// (~vec3(0.002,0.024,0.04) after the 0.04 skylight factor). The old
+// (0.05,0.20,0.36) was ~10x brighter and twice as blue-dominant, which is
+// why Zephyr measured blue-dom +56 in deep water vs iterationT's +25.7.
+#define WATER_SCATTER_DEEP         vec3(0.035, 0.11, 0.18)
+// M60 / M61 / M75: the SURFACE mirror gives way to the water body on long
+// paths, otherwise WATER_REFL_GAIN=16 overwrites every bit of the extinction.
+// M75 probe (z_m75_depth.png) measured radial waterPath 1.8 m at the visible
+// shallow blocks, 6.5 m mid, 12.5 m at the far water. At the old 6/18 + 0.45
+// the deep field still had reflWeight ~0.63, so the sky/env mirror covered
+// the turbidity (fade 0.85 A/B: deep luma 101.5 -> 88.7, std 20.4 -> 16.5).
+// Recalibrate to the measured path so only the shallow half keeps a mirror.
+#define WATER_REFL_PATH_FADE       0.85 //[0 0.25 0.45 0.6 0.75 0.85 1]
+#define WATER_REFL_PATH_START      4.0
+#define WATER_REFL_PATH_END        11.0
+// M75: envR is a FIXED screen-space lookup (texCoord.y + LIFT). On long water
+// paths it maps one narrow bank strip across the whole surface, producing the
+// infinitely stretched vertical reflections. Fade that lookup out with the
+// water path; deep water then shows diffuse sky + turbidity instead.
+#define WATER_REFL_ENV_START       4.0
+#define WATER_REFL_ENV_END         10.0
 #define WATER_REFRACT_STRENGTH     0.005 //[0 0.002 0.005 0.01 0.02 0.035]
 #define WATER_BODY_MIX             1.00 //[0 0.25 0.45 0.65 0.8 0.9 1]
 // M64 - ONE flow direction, ONE time source, ONE wave field shared by the
@@ -368,33 +402,14 @@
 // M65: one time source for the surface AND the caustics; doubled so the
 // east-west advance is visible over a couple of seconds.
 #define WATER_WAVE_SPEED           0.60
-// PROPAGATION direction (world xz). Gerstner phase lines dot(dir, coord) =
-// const ARE the visible crests, so they run PERPENDICULAR to this vector.
-// (1,0) = travel east-west, crests north-south  <- requested lake look
-// (0,1) = travel north-south, crests east-west
+// M70: mean flow direction used by the wave-slope gate and crest modulation.
+// The wave SHAPE now comes from iterationT's six-layer noise field in
+// common.glsl (WAVE_SCALE / WAVE_HEIGHT / CAUSTICS_TEX_RESOLUTION above).
 #define WATER_WAVE_DIR             vec2(1.0, 0.0)
-// M67: ZERO spread. Any per-octave angle makes the composite crests drift
-// away from exactly perpendicular to the flow. Layering now comes only from
-// the different wavelengths / amplitudes (photon's flowing-water branch).
-#define WATER_WAVE_SPREAD          0.0
-#define WATER_WAVE_ITERATIONS      4
-#define WATER_WAVE_PERSISTENCE     0.50
-#define WATER_WAVE_LACUNARITY      1.50
-#define WATER_WAVE_FREQUENCY       0.55
-// M64: keep the phase noise WEAK. It must only bend crests gently; 0.80
-// (multiplied by k) dominated the phase and shredded them into filaments.
-#define WATER_WAVE_NOISE_STRENGTH  0.10
-// M64: the calibrated slope amplitude is far too small for the raw crests to
-// show through WATER_FACET_GAIN, so modulate the water colour with the wave
-// height directly (long bands, one flow direction, advancing across them).
-#define WATER_CREST_CONTRAST       1.10
-// M52/M62 - broad swell is ADDED under the ripple chain, never mixed over
-// it; zephyr_waterHeight normalises the sum to preserve the slope amplitude.
-#define WATER_SWELL_MIX            0.45 //[0 0.15 0.3 0.45 0.6 0.75 0.9 1.0]
-#define WATER_SWELL_FREQ           0.12
-#define WATER_SWELL_WAVELENGTH     9.00
-#define WATER_SWELL_SPEED          0.35
-#define WATER_SWELL_NOISE          1.50
+// Crest luminance bands. iterationT gets these from specular normals; Zephyr
+// keeps a modest direct term because its WATER_WAVE_INFLUENCE is calibrated
+// for the reflection pass and is too small to show ripples on its own.
+#define WATER_CREST_CONTRAST       0.5
 #define WATER_WAVE_INFLUENCE       0.06 //[0.03 0.06 0.09 0.14 0.22 0.35]
 #define WATER_WAVE_STRENGTH        0.65
 // -------------------------------------------------------------------------

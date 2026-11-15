@@ -31,6 +31,11 @@ const int colortex8Format = RGBA16F;
 // waving). Cleared to 0 for static geometry. Only gbuffers write it;
 // composite2 subtracts it from the reprojected history UV.
 const int colortex9Format = RG16F;
+// M70: dedicated WAVE-NORMAL map for refractive caustics (iterationT's
+// colortex7). deferred writes it every frame, composite samples it in the
+// 3x3 focusing loop. No pass both reads and writes it, so NO flip entry and
+// NO ping-pong pair are needed (unlike the TAA history in colortex6).
+const int colortex10Format = RGBA16F;
 const bool colortex6Clear = false;
 
 const bool colortex3MipmapEnabled = true;
